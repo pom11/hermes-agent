@@ -105,7 +105,8 @@ class DispatchResult:
     respawn_guarded: list[tuple[str, str]] = field(default_factory=list)
     """``(task_id, reason)`` skipped by the respawn guard: ``"blocker_auth"``
     (quota/auth error — also auto-blocked), ``"recent_success"`` (completed run
-    within guard window), ``"active_pr"`` (GitHub PR URL in a recent comment)."""
+    within guard window), ``"active_pr"`` (GitHub PR URL in a recent comment),
+    ``"active_pr_resolved"`` (that PR was proved MERGED — terminal hold)."""
     rate_limited: list[str] = field(default_factory=list)
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
@@ -136,6 +137,16 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
             continue
         for _task_id, reason in res.respawn_guarded:
             counts[reason] = counts.get(reason, 0) + 1
+        # Non-guard holds: without these the warning is a bare zero-spawn count
+        # with no "held back by" clause, the blind spot the operator had to work
+        # around by hand (measured live 2026-11-23).
+        if res.skipped_nonspawnable:
+            counts["skipped_nonspawnable"] = counts.get("skipped_nonspawnable", 0) + len(res.skipped_nonspawnable)
+        if res.skipped_unassigned:
+            counts["skipped_unassigned"] = counts.get("skipped_unassigned", 0) + len(res.skipped_unassigned)
+        if res.skipped_per_profile_capped:
+            counts["skipped_per_profile_capped"] = (
+                counts.get("skipped_per_profile_capped", 0) + len(res.skipped_per_profile_capped))
         if res.rate_limited:
             counts["rate_limited"] = counts.get("rate_limited", 0) + len(res.rate_limited)
         if res.skipped_locked:
@@ -1548,6 +1559,83 @@ def _profile_exists_fn() -> Optional[Callable[[str], bool]]:
     return _gated
 
 
+# How long one PR's merge state is reused across ticks. The guard fires every
+# tick (~62 s), so an uncached ``gh`` read would be one network round-trip per
+# held card per minute; 15 minutes still resolves a merge promptly.
+_PR_STATE_TTL_SECONDS = 900
+_PR_STATE_TTL_CACHE: dict[str, tuple[float, str]] = {}
+
+
+def _pr_state_fn() -> Optional[Callable[..., str]]:
+    """``kanban_pr_acceptance.pr_merge_state``, or ``None`` when it cannot be
+    imported (local import avoids a cycle; callers treat that as ``UNKNOWN``
+    and keep holding the card). Tests monkeypatch this seam, so no test ever
+    shells out to ``gh``."""
+    try:
+        from hermes_cli.kanban_pr_acceptance import pr_merge_state
+    except Exception:
+        return None
+    return pr_merge_state
+
+
+def _pr_merge_state(url: str, *, assignee: Optional[str]) -> str:
+    """Cached :func:`kanban_pr_acceptance.pr_merge_state` for ``url``;
+    ``UNKNOWN`` when unavailable.
+
+    ``UNKNOWN`` is cached too: the guard holds either way, and a broken login
+    must not be hammered once per tick. Fail closed — only ``MERGED`` resolves.
+    """
+    now = time.time()
+    hit = _PR_STATE_TTL_CACHE.get(url)
+    if hit is not None and now - hit[0] < _PR_STATE_TTL_SECONDS:
+        return hit[1]
+    state_fn = _pr_state_fn()
+    if state_fn is None:
+        return "UNKNOWN"
+    try:
+        state = state_fn(url, assignee=assignee)
+    except Exception:
+        state = "UNKNOWN"
+    if state not in ("MERGED", "OPEN", "CLOSED"):
+        state = "UNKNOWN"
+    _PR_STATE_TTL_CACHE[url] = (now, state)
+    return state
+
+
+def _resolve_merged_active_pr(conn: sqlite3.Connection, task_id: str, url: str,
+                              assignee: Optional[str]) -> bool:
+    """Resolve a card the ``active_pr`` guard is holding whose PR is MERGED.
+
+    Completes it (``done means merged``); if completion is refused or raises,
+    blocks it ``needs_input`` — never ``dependency``, which ``recompute_ready``
+    could promote back into the spawn path. Either way writes
+    ``active_pr_resolved`` so :func:`check_respawn_guard` holds it terminally.
+    True when the card left the spawn path this tick.
+    """
+    if _pr_merge_state(url, assignee=assignee) != "MERGED":
+        return False
+    action = "completed"
+    try:
+        completed = _kb.complete_task(
+            conn, task_id, summary=f"PR {url} merged (sha unavailable) — dispatcher closed "
+                                   "the card instead of re-spawning against a merged PR.",
+            metadata={"resolved_by": "dispatcher_active_pr_merged", "pr": url},
+        )
+    except Exception:
+        completed = False
+    if not completed:
+        action = "blocked"
+        try:
+            _kb.block_task(conn, task_id, kind="needs_input",
+                           reason=f"active_pr: PR {url} is MERGED; card left for an operator to close")
+        except Exception:
+            pass
+    with _kb.write_txn(conn):
+        _kb._append_event(conn, task_id, "active_pr_resolved",
+                          {"pr": url, "state": "MERGED", "action": action})
+    return True
+
+
 def _dispatch_profile_allowlist(normalize_profile_name) -> Optional[frozenset]:
     """Per-home claim allowlist ``kanban.dispatch_profiles`` (#110995).
 
@@ -1914,6 +2002,13 @@ def _dispatch_lane_task(
             return False
     guard_reason = check_respawn_guard(conn, task_id, lane=lane)
     if guard_reason is not None:
+        # A held PR can still be provably done. Resolve it instead of holding
+        # forever; dry runs never probe and never mutate (D3). Every other
+        # state (OPEN/CLOSED/UNKNOWN) keeps the guard exactly as today.
+        if guard_reason == "active_pr" and not dry_run:
+            pr_url = guarded_pr_url(conn, task_id)
+            if pr_url is not None and _resolve_merged_active_pr(conn, task_id, pr_url, assignee):
+                return False
         result.respawn_guarded.append((task_id, guard_reason))
         # Event so ``hermes kanban tail`` shows why the task looks stuck.
         # Honour kanban.default_assignee: when the dispatcher hits an unassigned ready task and an
@@ -1922,9 +2017,19 @@ def _dispatch_lane_task(
         # the operator's intent ("default") was perfectly clear (#27145). Mutating the row (not just the
         # in-memory view) keeps diagnostics and the board state consistent: the task is now legitimately
         # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
+        # Write the diagnostic once, not once per tick forever: a repeat only when
+        # something else happened on the card since (same dedupe as the
+        # skipped_nonspawnable row above). The in-memory bucket still reports
+        # every tick.
         if not dry_run:
             with _kb.write_txn(conn):
-                _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
+                payload = _kb._json_or_null({"reason": guard_reason})
+                last = conn.execute(
+                    "SELECT kind, payload FROM task_events WHERE task_id = ? "
+                    "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
+                if (last is None or last["kind"] != "respawn_guarded"
+                        or last["payload"] != payload):
+                    _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
         return False
 
     def _count_spawn(name: str) -> None:
@@ -2707,4 +2812,4 @@ from hermes_cli import kanban_db_workspace as _kbw
 # Sibling import is last too: ``kanban_db_respawn_guard`` defers its own
 # ``_kb`` import, so this binds even while ``kanban_db`` is mid-import, and it
 # keeps ``kanban_db_dispatch.check_respawn_guard`` patchable for tests.
-from hermes_cli.kanban_db_respawn_guard import check_respawn_guard
+from hermes_cli.kanban_db_respawn_guard import check_respawn_guard, guarded_pr_url
