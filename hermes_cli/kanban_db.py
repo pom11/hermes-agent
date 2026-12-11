@@ -2082,7 +2082,7 @@ def _claim_and_open_run(
            SET status        = 'running',
                claim_lock    = ?,
                claim_expires = ?,
-               started_at    = COALESCE(started_at, ?)
+               started_at    = ?
          WHERE id = ?
            AND status = '{source_status}'
            AND claim_lock IS NULL AND (? IS NULL OR assignee = ?)
@@ -2441,7 +2441,7 @@ def reclaim_task(
         retry_status = _retry_status_for_run(conn, task_id)
         cur = conn.execute(
             "UPDATE tasks SET status = ?, claim_lock = NULL, "
-            "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
+            "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, started_at = NULL "
             "WHERE id = ? AND status IN ('running', 'ready', 'blocked') "
             "AND claim_lock IS ?", (retry_status, task_id, prev_lock),
         )
