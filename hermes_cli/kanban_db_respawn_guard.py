@@ -65,8 +65,10 @@ def check_respawn_guard(
     a re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
     (PR URL in a recent comment; re-spawning risks a duplicate PR — unless a
     handoff event followed the comment: the named profile must work on that
-    PR). The review lane skips the last two: they are the *inputs* to a review
-    handoff. Stale / dead claim locks are NOT a guard reason — the reclaim
+    PR). Once a tick proved that PR MERGED and wrote ``active_pr_resolved``,
+    that event is a terminal hold: completion failed, so the card still must
+    not re-enter the spawn path. The review lane skips the last two: they are
+    the *inputs* to a review handoff. Stale / dead claim locks are NOT a guard reason — the reclaim
     passes own those.
     """
     row = conn.execute(
@@ -152,6 +154,12 @@ def check_respawn_guard(
                                           cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
                 if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
     if pr_times:
+        # A prior tick proved this PR MERGED and tried to resolve the card. That
+        # is terminal even when completion was refused: the PR is done, so the
+        # card must never re-enter the spawn path.
+        if any(_rows_since(conn, "task_events", task_id, max(pr_times),
+                           "AND kind = 'active_pr_resolved'")):
+            return "active_pr_resolved"
         # Strictly after: a same-second tie stays guarded (fail closed).
         if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
                 conn, "task_events", task_id, max(pr_times),
@@ -160,6 +168,21 @@ def check_respawn_guard(
         return "active_pr"
 
     return None
+
+
+def guarded_pr_url(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """Newest PR URL that made :func:`check_respawn_guard` return ``active_pr``,
+    read under exactly that function's window/unreadable-time rules. Lives with
+    the guard so both reads share one set of constants; the dispatcher resolves
+    a merged PR with it."""
+    now = int(time.time())
+    newest: Optional[tuple[int, str]] = None
+    for t, comment in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
+                                  cols=", body", unreadable=now):
+        match = _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(comment["body"]) or "")
+        if match and (newest is None or t >= newest[0]):
+            newest = (t, match.group(0))
+    return newest[1] if newest is not None else None
 
 
 _GUARD_TIME_COLS = {"task_runs": "ended_at", "task_events": "created_at", "task_comments": "created_at"}
