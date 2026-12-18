@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 import threading
@@ -752,3 +753,19 @@ def test_turn_lease_fence_walks_continuation_that_inherited_fork_markers(store):
     ]
     lease.release_turn_lease(session_id="delegate-continuation", holder=delegate_holder)
     lease.release_turn_lease(session_id="branch-continuation", holder=branch_holder)
+
+
+def test_list_active_turn_lease_ids_answers_empty_quietly_without_the_table(store, caplog):
+    """A db that predates the session_turn_leases table has zero active leases: the verb answers
+    the empty set without raising and without logging a store failure (the read path never runs
+    DDL on someone else's store, as scale_to_zero's holder scan already does)."""
+    lease = store.coordination
+    create_session(store.holder(), "probe", "test")  # a write: the table exists now
+    raw = sqlite3.connect(store.store_path)
+    with raw:
+        raw.execute("DROP TABLE session_turn_leases")
+    raw.close()
+
+    with caplog.at_level(logging.WARNING, logger="hermes_state"):
+        assert lease.list_active_turn_lease_ids() == ()
+    assert [r.getMessage() for r in caplog.records] == []
