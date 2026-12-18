@@ -360,6 +360,16 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         try:
             store = self._store.holder()
             with translated(), store._read_ctx() as conn:
+                if conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'session_turn_leases'"
+                ).fetchone() is None:
+                    # A store that predates the lease table (a fresh home opens with it in
+                    # SCHEMA_SQL; an upgraded one gains it through the write-path catch-up,
+                    # and a read path never runs DDL on someone else's store) holds zero
+                    # active leases: answer the empty set quietly, as scale_to_zero's
+                    # read-only holder scan does, instead of a WARNING traceback per call.
+                    return ()
                 rows = conn.execute(
                     "SELECT conversation_id, holder FROM session_turn_leases WHERE expires_at > ?",
                     (now,),
