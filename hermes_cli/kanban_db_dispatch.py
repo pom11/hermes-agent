@@ -1602,37 +1602,156 @@ def _pr_merge_state(url: str, *, assignee: Optional[str]) -> str:
     return state
 
 
+_PR_BRANCH_TTL_CACHE: dict[str, tuple[float, Optional[str]]] = {}
+
+
+def _pr_branch_fn() -> Optional[Callable[..., Optional[str]]]:
+    """``kanban_pr_acceptance.pr_head_branch``, or ``None`` when it cannot be
+    imported (same late-import rule as :func:`_pr_state_fn`; callers treat
+    ``None`` as identity-unprovable and refuse). Tests monkeypatch this seam,
+    so no test ever shells out to ``gh``."""
+    try:
+        from hermes_cli.kanban_pr_acceptance import pr_head_branch
+    except Exception:
+        return None
+    return pr_head_branch
+
+
+def _pr_head_branch_cached(url: str, *, assignee: Optional[str]) -> Optional[str]:
+    """Cached :func:`kanban_pr_acceptance.pr_head_branch`; ``None`` on any
+    failure. ``None`` is cached too (same TTL as the merge-state probe): an
+    unreadable head branch must not be re-probed once per tick."""
+    now = time.time()
+    hit = _PR_BRANCH_TTL_CACHE.get(url)
+    if hit is not None and now - hit[0] < _PR_STATE_TTL_SECONDS:
+        return hit[1]
+    branch_fn = _pr_branch_fn()
+    if branch_fn is None:
+        return None
+    try:
+        head = branch_fn(url, assignee=assignee)
+    except Exception:
+        head = None
+    if not (isinstance(head, str) and head):
+        head = None
+    _PR_BRANCH_TTL_CACHE[url] = (now, head)
+    return head
+
+
+def _pr_identity_refusal(conn: sqlite3.Connection, task_id: str, url: str,
+                         *, assignee: Optional[str]) -> Optional[str]:
+    """Name why this comment URL may NOT close the card, or ``None`` when the
+    URL is proven to be the card's own published PR.
+
+    Reviewer 12-24 finding #1: ``MERGED`` is merge evidence, not ownership —
+    a merged PR from any repo/branch used to satisfy any card. The card's
+    published-PR identity is what the row itself carries:
+
+    * ``completion_contract`` as a full PR URL -> repo + exact number bind
+      (the strongest identity: branch is then implied by the number);
+    * ``completion_contract`` as ``OWNER/REPO`` -> repo binds, and the PR's
+      head ref must equal the card's ``branch_name``;
+    * no contract -> nothing on the card names a repo, so NO comment URL can
+      ever be proven its own and completion is refused outright.
+
+    Fail closed on every gap: unparsable URL, unbound repo/branch, unreadable
+    head ref, or any mismatch. The returned string names the failing binding
+    for the board.
+    """
+    from hermes_cli.kanban_pr_acceptance import _PR, _REPO
+
+    row = conn.execute(
+        "SELECT completion_contract, branch_name FROM tasks WHERE id = ?",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return "card-missing: task row vanished mid-tick"
+    contract, branch = row["completion_contract"], row["branch_name"]
+    if contract == "local-only":  # the create_task default: no repository is bound
+        contract = None
+    observed = _PR.fullmatch(url or "")
+    if observed is None:
+        return "url-unparseable: the guarded comment text is not an exact github.com PR URL"
+    repo, number = observed[1], int(observed[2])
+    declared = _PR.fullmatch(contract or "")
+    if declared is None and contract and not _REPO.fullmatch(contract):
+        return f"contract-unrecognized: completion_contract {contract!r} names no repository"
+    expected_repo = declared[1] if declared is not None else (contract or None)
+    if expected_repo is None:
+        return ("unbound-repo: the card has no completion_contract naming a repository, "
+                "so a comment URL cannot be proved to be its published PR")
+    if repo.casefold() != expected_repo.casefold():
+        return f"repo-mismatch: the PR is in {repo!r}, the card's contract names {expected_repo!r}"
+    if declared is not None:
+        expected_number = int(declared[2])
+        if number != expected_number:
+            return (f"number-mismatch: the PR is #{number}, the card's published PR "
+                    f"is #{expected_number}")
+        return None
+    # Repo-only binding: the head ref is what pins this repo's merged PR to
+    # THIS card's work, so it must be read, and it must match.
+    if not branch:
+        return ("unbound-branch: the card has no branch_name to match the PR head ref "
+                "against, so a repo match alone cannot prove ownership")
+    head = _pr_head_branch_cached(url, assignee=assignee)
+    if head is None:
+        return "branch-unknown: GitHub did not return the PR head ref for the guard to match"
+    if head != branch:
+        return f"branch-mismatch: the PR head ref is {head!r}, the card's branch is {branch!r}"
+    return None
+
+
 def _resolve_merged_active_pr(conn: sqlite3.Connection, task_id: str, url: str,
                               assignee: Optional[str]) -> bool:
     """Resolve a card the ``active_pr`` guard is holding whose PR is MERGED.
 
-    Completes it (``done means merged``); if completion is refused or raises,
-    blocks it ``needs_input`` — never ``dependency``, which ``recompute_ready``
-    could promote back into the spawn path. Either way writes
-    ``active_pr_resolved`` so :func:`check_respawn_guard` holds it terminally.
+    Merge state alone never resolves: :func:`_pr_identity_refusal` must prove
+    the URL is the card's own published PR first.
+
+    Identity proven   -> completes it (``done means merged``); if completion
+                         is refused or raises, blocks it ``needs_input`` —
+                         never ``dependency``, which ``recompute_ready`` could
+                         promote back into the spawn path.
+    Identity refused  -> blocks it ``needs_input`` naming the refusal; a
+                         foreign PR never closes a card.
+
+    Either way writes ``active_pr_resolved`` (with the named ``reason`` on a
+    refusal) so :func:`check_respawn_guard` holds it terminally.
     True when the card left the spawn path this tick.
     """
     if _pr_merge_state(url, assignee=assignee) != "MERGED":
         return False
     action = "completed"
-    try:
-        completed = _kb.complete_task(
-            conn, task_id, summary=f"PR {url} merged (sha unavailable) — dispatcher closed "
-                                   "the card instead of re-spawning against a merged PR.",
-            metadata={"resolved_by": "dispatcher_active_pr_merged", "pr": url},
-        )
-    except Exception:
-        completed = False
+    refusal = _pr_identity_refusal(conn, task_id, url, assignee=assignee)
+    completed = False
+    if refusal is None:
+        try:
+            completed = _kb.complete_task(
+                conn, task_id, summary=f"PR {url} merged (sha unavailable) — dispatcher closed "
+                                       "the card instead of re-spawning against a merged PR.",
+                # ``published_pr`` makes a contract card run the native
+                # acceptance gate on ITS OWN PR; it is ignored when the card
+                # carries no contract (which now cannot reach this line).
+                metadata={"resolved_by": "dispatcher_active_pr_merged", "pr": url,
+                          "published_pr": url},
+            )
+        except Exception:
+            completed = False
     if not completed:
         action = "blocked"
+        detail = (f"PR {url} is MERGED; card left for an operator to close"
+                  if refusal is None else
+                  f"PR {url} is MERGED but is not this card's published PR ({refusal})")
         try:
             _kb.block_task(conn, task_id, kind="needs_input",
-                           reason=f"active_pr: PR {url} is MERGED; card left for an operator to close")
+                           reason=f"active_pr: {detail}")
         except Exception:
             pass
+    payload = {"pr": url, "state": "MERGED", "action": action}
+    if refusal is not None:
+        payload["reason"] = refusal.split(":", 1)[0]
     with _kb.write_txn(conn):
-        _kb._append_event(conn, task_id, "active_pr_resolved",
-                          {"pr": url, "state": "MERGED", "action": action})
+        _kb._append_event(conn, task_id, "active_pr_resolved", payload)
     return True
 
 

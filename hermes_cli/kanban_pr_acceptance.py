@@ -164,6 +164,31 @@ def pr_merge_state(url: str, *, assignee: str | None = None) -> str:
     return state if state in {"MERGED", "OPEN", "CLOSED"} else "UNKNOWN"
 
 
+def pr_head_branch(url: str, *, assignee: str | None = None) -> str | None:
+    """The PR's head (source) branch name for an exact PR URL, else ``None``.
+
+    Identity evidence for the dispatcher's merged-PR resolution: a merged PR
+    may only close the card whose own published PR it is, and the card's
+    ``branch_name`` proves that only against the PR's real head ref. Same
+    transport and profile-home routing as :func:`pr_merge_state`; every
+    failure — auth, transport, shape, unparseable — collapses to ``None`` and
+    the caller must fail closed.
+    """
+    match = _PR.fullmatch(url or "")
+    if not match:
+        return None
+    repo, number = match[1], int(match[2])
+    owner, name = repo.split("/")
+    query = (f'{{repository(owner:{json.dumps(owner)},name:{json.dumps(name)})'
+             f'{{pullRequest(number:{number:d}){{headRefName}}}}}}')
+    try:
+        data = _api("graphql", query=query, profile_home=_assignee_profile_home(assignee))
+        head = data["data"]["repository"]["pullRequest"]["headRefName"]
+    except Exception:
+        return None
+    return head if isinstance(head, str) and head else None
+
+
 def collect_acceptance(contract: str, published_pr: str | None,
                        assignee: str | None = None) -> dict:
     receipt = {"ok": False, "classification": "missing", "head_sha": None,
