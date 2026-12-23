@@ -694,11 +694,43 @@ def _repo_root_for_worktree_target(path: Path) -> Optional[Path]:
         current = current.parent
 
 
+def _owning_repo_root(checkout_path: Path) -> Optional[Path]:
+    """The repo that OWNS the (possibly linked) checkout at ``checkout_path``.
+
+    ``git-common-dir`` is the owning repo's shared git dir: correct for a
+    linked worktree wherever it lives, including OUT of every repo tree (the
+    configurable out-of-tree anchor). The filesystem parent walk
+    (``_repo_root_for_worktree_target``) cannot answer this for an existing
+    checkout: outside every repo it finds nothing, and a worktree nested
+    inside a foreign repo wrongly resolves THAT repo — anchoring the task's
+    worktree on the wrong repository. The ``.git`` parent candidate is
+    verified to answer with the same common dir before it is trusted; a bare
+    or custom-git-dir layout returns ``None`` (callers refuse, never guess).
+    """
+    common = _git_common_dir(checkout_path)
+    if common is None:
+        return None
+    candidate = common.parent
+    if _path_key(_git_common_dir(candidate)) != _path_key(common):
+        return None
+    return candidate
+
+
 def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
     """Materialize ``target`` as a linked git worktree under ``repo_root``."""
     target = target.expanduser()
     repo_common = _git_common_dir(repo_root)
     if target.exists() and repo_common is not None and _path_key(_git_common_dir(target)) == _path_key(repo_common):
+        # Idempotent re-dispatch: the target is already a checkout of THIS
+        # repo. It may only be reused while it sits on exactly this task's
+        # branch — a foreign branch here means another task's provenance, and
+        # running on it would book this task's work under that branch.
+        current = _git_current_branch(target)
+        if current != branch_name:
+            raise RuntimeError(
+                f"refusing to reuse existing worktree {target} of repo {repo_root}: "
+                f"it is checked out on {current!r}, not the task's branch {branch_name!r}"
+            )
         return
     target.parent.mkdir(parents=True, exist_ok=True)
     if _git_branch_exists(repo_root, branch_name):
@@ -792,16 +824,26 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
         # branch (decompose children inherit the root's workspace_path
         # verbatim, so siblings all point here). Reusing it would run this task
         # on the other task's branch — silent cross-task provenance corruption,
-        # unsafe under concurrency — so fall back to our own worktree.
-        fallback_root = _repo_root_for_worktree_target(requested.parent)
+        # unsafe under concurrency — so fall back to our own worktree, anchored
+        # on the repo that OWNS this checkout (git-common-dir: correct even
+        # when the worktree lives out of every repo tree, where a parent walk
+        # finds nothing or, worse, a foreign neighbour repo).
+        fallback_root = _owning_repo_root(requested)
         if fallback_root is not None:
             fallback = _worktree_anchor(fallback_root) / task.id
             if _path_key(fallback.resolve(strict=False)) != _path_key(requested_resolved):
                 _ensure_git_worktree(fallback_root, fallback, branch_name)
                 return fallback.resolve(strict=False), branch_name
-        # No repo to anchor a fallback on (or the occupied path IS this task's
-        # own canonical worktree): keep the legacy reuse rather than fail dispatch.
-        return requested_resolved, actual_branch or branch_name
+        # Either the occupied path IS this task's own canonical worktree, but
+        # checked out on someone else's branch, or no owning repo could be
+        # resolved to materialize a per-task worktree. Never hand this task the
+        # foreign-branch checkout (the legacy reuse): refuse, naming the
+        # mismatch, and let the operator resolve it.
+        raise RuntimeError(
+            f"task {task.id} refuses to reuse {requested_resolved}: it is checked "
+            f"out on {actual_branch!r}, not this task's branch {branch_name!r}"
+            + ("" if fallback_root is not None else "; its owning repo could not be resolved")
+        )
 
     repo_root = _git_toplevel(requested)
     if repo_root is not None and _path_key(requested_resolved) == _path_key(repo_root):
