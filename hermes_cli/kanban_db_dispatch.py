@@ -1028,11 +1028,18 @@ class _DeadWorker:
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
+    restart_requeued: bool = False
+    """Killed while a gateway restart marker was fresh: an expected operational
+    event, not a worker failure — returns to the source phase and NEVER reaches
+    :func:`_record_task_failure`, so it cannot count or trip toward ``gave_up``."""
 
     @property
     def run_outcome(self) -> str:
-        # A rate-limited requeue is recorded as ``rate_limited`` so board history
-        # doesn't show a phantom crash for a quota wall.
+        # A restart requeue books as ``gateway_restart`` and a rate-limited requeue
+        # as ``rate_limited`` so board history doesn't show a phantom crash for an
+        # operational event or a quota wall.
+        if self.restart_requeued:
+            return "gateway_restart"
         return "rate_limited" if self.rate_limited else "crashed"
 
 
@@ -1132,6 +1139,7 @@ class _CrashSweep:
 
     crashed: list[str] = field(default_factory=list)
     rate_limited: list[str] = field(default_factory=list)
+    restart_requeued: list[str] = field(default_factory=list)
     # ``(task_id, pid, claimer, dead_worker)``: accounted after the txn via
     # ``_record_task_failure`` (needs its own write_txn).
     crash_details: list[tuple[str, int, str, _DeadWorker]] = field(default_factory=list)
@@ -1140,9 +1148,43 @@ class _CrashSweep:
     exited_hook_payloads: list[dict] = field(default_factory=list)
 
 
+#: How long after a gateway restart a plain crash kill is still attributed to it.
+#: A worker SIGTERM'd by the restart dies within seconds of the marker; this
+#: covers a slow service bounce, while a stale marker can never excuse a genuine
+#: crash from hours later.
+_GATEWAY_RESTART_ATTRIBUTION_WINDOW_S = 1800
+
+
+def _restart_reason_for_sweep() -> Optional[str]:
+    """A fresh gateway restart marker's reason, read ONCE per sweep so every dead
+    worker on a mid-restart tick is judged by the same reading. None = no restart
+    in flight (or the marker cannot be read) and the sweep books plain crashes."""
+    try:
+        from gateway.status import gateway_restart_reason_within
+        return gateway_restart_reason_within(_GATEWAY_RESTART_ATTRIBUTION_WINDOW_S)
+    except Exception:  # health: allow BLE001 -- an unreadable marker must never void the reclaim sweep; workers just book as plain crashes
+        return None
+
+
+def _reattribute_to_gateway_restart(dead: _DeadWorker, restart_reason: str) -> _DeadWorker:
+    """Book a plain-crash kill as a gateway-restart requeue: an expected
+    operational event, not a worker failure. Everything else about the reclaim is
+    unchanged (source phase restored, claim released); only the breaker is kept
+    off this class — the caller excludes it from ``crash_details``."""
+    dead.restart_requeued = True
+    dead.event_kind = "gateway_restart"
+    dead.event_payload["gateway_restart"] = restart_reason
+    dead.error_text = (
+        "gateway restart: worker killed while the gateway was being restarted — "
+        "requeued without counting a failure. " + dead.error_text
+    )
+    return dead
+
+
 def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None) -> _CrashSweep:
     """Release every host-local ``running`` task whose worker PID is dead."""
     sweep = _CrashSweep()
+    restart_reason = _restart_reason_for_sweep()
     with _kb.write_txn(conn):
         rows = conn.execute(
             "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee "
@@ -1172,6 +1214,15 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
             apply_attempt_note(conn, row["id"], pid, dead)
+            if (
+                restart_reason
+                and not (dead.rate_limited or dead.protocol_violation or dead.terminal_provider)
+            ):
+                # A plain-crash booking while a gateway restart was just requested: the
+                # kill came from the restart, not from the task. Worker-side verdicts
+                # (quota wall, clean-exit protocol violation, terminal provider error)
+                # outrank the marker and keep their own bookings.
+                dead = _reattribute_to_gateway_restart(dead, restart_reason)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
@@ -1200,7 +1251,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 "outcome": dead.run_outcome,
                 "retry_status": retry_status,
             })
-            if dead.rate_limited or dead.protocol_violation:
+            if dead.rate_limited or dead.protocol_violation or dead.restart_requeued:
                 # Stamp last_failure_error WITHOUT touching ``consecutive_failures``
                 # for the board UI and the retry worker (``check_respawn_guard``
                 # judges a rate-limited run by its outcome, not this text); a
@@ -1212,6 +1263,10 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 )
             if dead.rate_limited:
                 sweep.rate_limited.append(row["id"])
+            elif dead.restart_requeued:
+                # Never enters ``crash_details``: the breaker and the systemic-error
+                # trip cannot see this class, so a restart can never reach ``gave_up``.
+                sweep.restart_requeued.append(row["id"])
             else:
                 sweep.crashed.append(row["id"])
                 sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))

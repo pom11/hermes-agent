@@ -1569,6 +1569,54 @@ def _get_planned_stop_marker_path() -> Path:
     return _get_process_hermes_home() / _PLANNED_STOP_MARKER_FILENAME
 
 
+# ── gateway restart marker (survives the restart it records) ──────────────────
+# The planned-stop marker above is CONSUMED by the dying gateway and carries a
+# 60 s TTL, so after a stop/restart nothing on disk says why the gateway's
+# children died. The kanban dispatcher reclaims workers killed in a gateway
+# restart; to book them as an expected operational event instead of a worker
+# failure, it needs a record that outlives the restart. This marker is written
+# beside every planned stop, never consumed, and expires reader-side only.
+_GATEWAY_RESTART_MARKER_FILENAME = ".gateway-restart.json"
+
+
+def _get_gateway_restart_marker_path() -> Path:
+    return _get_process_hermes_home() / _GATEWAY_RESTART_MARKER_FILENAME
+
+
+def write_gateway_restart_marker(target_pid: int, reason: str = "planned gateway stop/restart") -> bool:
+    """Record that ``target_pid`` is being intentionally stopped, for readers that start AFTER the
+    restart (unlike the planned-stop marker, this one is never consumed). Writers other than
+    ``write_planned_stop_marker`` — an authorized external supervisor restart that bypasses the
+    planned-stop request — must call this directly, before the kill, so the cause stays knowable."""
+    return _write_marker(_get_gateway_restart_marker_path(), {
+        "target_pid": target_pid, "target_start_time": _get_process_start_time(target_pid),
+        "stopper_pid": os.getpid(), "written_at": _utc_now_iso(), "reason": reason,
+    })
+
+
+def gateway_restart_reason_within(ttl_s: int) -> Optional[str]:
+    """Reason from a gateway restart marker written within ``ttl_s`` seconds, else None.
+    Malformed or expired markers are unlinked here (they describe an event that can no longer
+    explain anything); a fresh marker is left in place — expiry, not consumption, retires it."""
+    path = _get_gateway_restart_marker_path()
+    record = _read_json_file(path)
+    if not record:
+        if path.exists() and path.stat().st_size > 0:
+            _unlink_quietly(path)  # unparseable garbage parses to nothing forever
+        return None
+    written_at = record.get("written_at") or ""
+    try:
+        age = (datetime.now(UTC) - datetime.fromisoformat(written_at)).total_seconds()
+    except (TypeError, ValueError):
+        _unlink_quietly(path)
+        return None
+    if age < 0 or age > ttl_s:
+        _unlink_quietly(path)
+        return None
+    reason = record.get("reason") or "planned gateway stop/restart"
+    return f"{reason} at {written_at}"
+
+
 def _marker_is_stale(written_at: str, ttl_s: int) -> bool:
     try:
         age = datetime.now(UTC) - datetime.fromisoformat(written_at)
@@ -1858,10 +1906,12 @@ def write_planned_stop_marker(target_pid: int) -> bool:
     """Record that ``target_pid`` is being stopped intentionally: unexpected SIGTERM exits non-zero
     so service managers revive the gateway; the CLI writes this first so a deliberate stop exits
     cleanly."""
-    return _write_marker(_get_planned_stop_marker_path(), {
+    planned_ok = _write_marker(_get_planned_stop_marker_path(), {
         "target_pid": target_pid, "target_start_time": _get_process_start_time(target_pid),
         "stopper_pid": os.getpid(), "written_at": _utc_now_iso(),
     })
+    write_gateway_restart_marker(target_pid)  # companion only; must never fail the stop request
+    return planned_ok
 
 
 _PLANNED_STOP_MUTEX_WAIT_S = 2.0
