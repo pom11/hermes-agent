@@ -136,14 +136,55 @@ def test_marker_write_skips_a_deleted_or_renamed_profile_home(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize('raw, expected', [('false', False), ('"false"', False), ('"no"', False),
-                                           ('"0"', False), ('true', True), ('"true"', True), (None, True)])
+                                           ('"0"', False), ('true', True), ('"true"', True), (None, False)])
 def test_auto_apply_reads_quoted_words_as_the_word(tmp_path, monkeypatch, raw, expected):
     """`hermes config set plugins.auto_apply '"false"'` and a hand-edited `auto_apply: "false"`
     store the STRING "false"; a raw bool() read it as enabled and applied updates unattended.
-    A config that never set the key (None) gets the default: on."""
+    A config that never set the key (None) gets the default: off (t_2ce24614)."""
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     body = 'plugins:\n  clone_timeout_seconds: 300\n' if raw is None else f'plugins:\n  auto_apply: {raw}\n'
     (tmp_path / 'config.yaml').write_text(body, encoding='utf-8')
     assert cad.auto_apply_enabled() is expected
     if raw is None:  # the readers without merged defaults (gateway, TUI) land on the same answer
-        assert cad.auto_apply_enabled(lambda _section, _key: None) is True
+        assert cad.auto_apply_enabled(lambda _section, _key: None) is False
+
+
+# ---------------------------------------------------------------------------
+# t_2ce24614 (C2): an UNSET plugins.auto_apply is OFF.
+#
+# The 2026-12-25 fleet incident: an unattended hourly plugin-update check auto-applied three
+# plugin updates, each bumping a plugin-declared member hash, each forcing a managed-env
+# re-sync, and the final selection was published to the SHARED facts.json the whole fleet
+# boots from — silently dropping every manually-installed package. A timer that re-resolves
+# the shared dependency environment under a running fleet is not a safe default; the update
+# now moves only in a supervised window or by explicit command
+# (`hermes plugins update <name>`, or `hermes plugins auto-update on`).
+# ---------------------------------------------------------------------------
+
+
+def test_unset_auto_apply_is_off_on_both_read_paths(tmp_path, monkeypatch):
+    """No plugins.auto_apply anywhere in the config: the merged-default reader AND the raw
+    readers (gateway, TUI) both answer OFF — the one law the incident turned on."""
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    (tmp_path / 'config.yaml').write_text('plugins:\n  clone_timeout_seconds: 300\n',
+                                          encoding='utf-8')
+    assert cad.auto_apply_enabled() is False
+    assert cad.auto_apply_enabled(lambda _section, _key: None) is False
+
+
+def test_unset_auto_apply_tick_applies_nothing_and_names_the_command_once(homed, caplog):
+    """One unattended tick, one pending update, config that set nothing: the apply seam
+    (which is the only path to Venv.apply) is NEVER called, and the user is told ONCE, by
+    name, what to run. A check tick that mutates the shared env unattended is the defect."""
+    applied = []
+    caplog.set_level('INFO')
+    result = cad.run_scheduled_check(
+        run_checks_fn=lambda _d: [_Result('plug', update_available=True)],
+        plugins_dir=homed / 'plugins',
+        apply_updates_fn=applied.append,
+        config_get=lambda _section, _key: None)
+    assert result[0].name == 'plug'  # the check itself still runs — it is read-only
+    assert applied == []
+    lines = [r.getMessage() for r in caplog.records if 'plugin updates available' in r.getMessage()]
+    assert len(lines) == 1
+    assert 'plug' in lines[0] and 'hermes plugins update' in lines[0]

@@ -1,4 +1,4 @@
-"""Unattended plugin updates shared by every surface: the ``plugins.auto_apply`` switch (default on), the
+"""Unattended plugin updates shared by every surface: the ``plugins.auto_apply`` switch (default off), the
 one-click "update all" (Desktop, dashboard, ``/plugins update``), the one-updater-per-plugin lock,
 and the notice ``hermes update`` prints when it moved catalog pins.
 
@@ -264,12 +264,12 @@ def catalog_pins_behind(home: Path) -> list[str]:
 def report_catalog_updates_after_hermes_update(home: Path, sibling_homes: list[tuple[str, Path]]) -> None:
     """An update can move catalog pins; installed plugins stay on their old pin until updated. Name
     them per profile, and clear that profile's check marker so its gateway re-checks on the next tick
-    (which applies them unless that profile turned ``plugins.auto_apply`` off)."""
+    (which applies them only if that profile turned ``plugins.auto_apply`` on — default is off,
+    t_2ce24614)."""
     for label, profile_home in [("this profile", home), *sibling_homes]:
         behind = catalog_pins_behind(profile_home)
         if not behind:
             continue
         _clear_check_marker(profile_home)
         print(f"  → {len(behind)} plugin update(s) from the new catalog in {label}: {', '.join(behind)}")
-        print("    the gateway applies them on its next plugin check unless auto-update is off; "
-              "now: hermes plugins update")
+        print("    a gateway tick applies them only with auto-update on; now: hermes plugins update")

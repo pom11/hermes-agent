@@ -116,7 +116,8 @@ def test_the_user_is_told_once_what_was_updated_and_what_needs_review(tmp_path, 
     def tick(rows):
         (tmp_path / "plugin-update-checks" / "last-run").unlink(missing_ok=True)
         cad.run_scheduled_check(run_checks_fn=lambda _d: rows, plugins_dir=tmp_path / "plugins",
-                                apply_updates_fn=apply, config_get=lambda _s, k: None if k == "auto_apply" else 24)
+                                apply_updates_fn=apply,
+                                config_get=lambda _s, k: True if k == "auto_apply" else 24)
         return claim_kept_notices()
 
     first = tick([_Row("fresh", "1" * 40, "2" * 40), _Row("needs-deps", "3" * 40, "4" * 40)])
@@ -137,14 +138,15 @@ def test_the_user_is_told_once_what_was_updated_and_what_needs_review(tmp_path, 
 
 
 def test_an_unreadable_config_never_overrides_an_opt_out(tmp_path, monkeypatch):
-    """Auto-apply is on when unset, but a config.yaml that cannot be parsed may hold the user's opt-out:
-    its stand-in defaults must not switch unattended updates back on."""
+    """Auto-apply is off when unset, but a config.yaml that cannot be parsed may hold a DIFFERENT
+    choice (an opt-in the fleet owner regrets, an opt-out mid-edit): its stand-in defaults must never
+    decide the question — a config that cannot be read applies nothing, and never raises either."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     config = tmp_path / "config.yaml"
     config.write_text("plugins:\n  auto_apply: false\nmodel: [unclosed\n", encoding="utf-8")
     assert cad.auto_apply_enabled() is False
     config.write_text("model: {}\n", encoding="utf-8")
-    assert cad.auto_apply_enabled() is True
+    assert cad.auto_apply_enabled() is False  # readable, unset: the default law (t_2ce24614)
 
 
 def test_a_gateway_whose_checkout_moved_waits_for_its_restart(tmp_path, monkeypatch):

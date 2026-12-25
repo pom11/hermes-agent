@@ -4,7 +4,7 @@ Runs at gateway start + the periodic tick when
 ``plugins.auto_update_check_hours`` (default 24, 0 disables) says it's
 due, writes a plugin-check receipt (pm.receipt, kind 'plugin-check'),
 and logs ONE actionable line when updates exist. ``plugins.auto_apply``
-(default on; ``hermes plugins auto-update off`` opts out) then applies
+(default off; ``hermes plugins auto-update on`` opts in) then applies
 catalog and tracked git updates through cmd_update's scan/consent
 pipeline; anything that needs a decision is skipped and surfaced, and
 the user is told once what was updated or needs review.
@@ -120,14 +120,16 @@ def check_interval_hours(config_get: Callable | None = None) -> float:
 
 
 def auto_apply_enabled(config_get: Callable | None = None) -> bool:
-    """``plugins.auto_apply``; unset means on. A config that cannot be read applies nothing: the
-    user's opt-out may be in it."""
+    """``plugins.auto_apply``; unset means OFF (t_2ce24614: an unattended tick that
+    re-resolves the shared managed env is not a safe default — updates move in a
+    supervised window or by explicit command). A config that cannot be read also
+    applies nothing: it may hold the user's opt-OUT, and so may a half-written one."""
     try:
         value = (config_get or _read_config_value)("plugins", "auto_apply")
     except (Exception, SystemExit):  # SystemExit: ConfigBackendUnavailable
         logging.getLogger(__name__).debug("plugins.auto_apply unreadable; not applying", exc_info=True)
         return False
-    return is_truthy_value(value, default=True)
+    return is_truthy_value(value, default=False)
 
 
 def _read_config_value(section: str, key: str):
@@ -382,10 +384,12 @@ def _run_check_locked(
             names,
         )
 
-    # Unattended apply (default on): the classes `hermes plugins update` can move (catalog re-pins to
-    # the reviewed sha, tracked git pulls), scan-gated by the update path itself, which also refuses a
-    # widened plugin, new dependencies or a too-new requires_hermes without a terminal. Pinned/manual/
-    # drift/pip are never auto-applied (their update_available is False/None or their class excludes it).
+    # Unattended apply (default OFF — t_2ce24614): only an explicit
+    # ``plugins.auto_apply: true`` lets a tick move code. The classes it may move are the ones
+    # `hermes plugins update` can move (catalog re-pins to the reviewed sha, tracked git pulls),
+    # scan-gated by the update path itself, which also refuses a widened plugin, new dependencies or
+    # a too-new requires_hermes without a terminal. Pinned/manual/drift/pip are never auto-applied
+    # (their update_available is False/None or their class excludes it).
     if apply_updates_fn and updates and auto_apply_enabled(config_get):
         _report_auto_apply(_auto_apply(updates, checked_installs, apply_updates_fn, log, plugins_dir), log)
 

@@ -1286,7 +1286,8 @@ def _run_post_update_maintenance(
     with _best_effort('Live plugin catalog cache invalidation failed: %s'):
         _invalidate_live_plugin_catalog_caches()
     # New catalog pins are not applied by this update: name them per profile and re-arm each
-    # profile's plugin check so its gateway applies them next tick (unless plugins.auto_apply is off).
+    # profile's plugin check so its gateway may apply them next tick (only a profile with
+    # plugins.auto_apply explicitly on has unattended apply — default is off, t_2ce24614).
     with _best_effort('Plugin catalog update notice failed: %s'):
         _report_catalog_plugin_updates()
 
