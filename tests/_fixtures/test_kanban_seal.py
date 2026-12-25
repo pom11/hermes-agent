@@ -16,9 +16,9 @@ import pytest
 
 from tests._fixtures.kanban_seal import (
     KanbanLiveRootRefusal,
-    kanban_seal,
     seal_test_kanban_home,
 )
+# The `sealed_kanban` fixture registers via tests/_fixtures/conftest.py.
 
 
 def test_hermetic_worker_env_is_stripped_and_pinned(tmp_path):
@@ -97,13 +97,13 @@ def test_live_root_pin_is_refused_before_any_write(tmp_path):
     assert not live_root.exists()
 
 
-def test_sealed_card_writes_land_in_the_sandbox(tmp_path, kanban_seal):
+def test_sealed_card_writes_land_in_the_sandbox(tmp_path, sealed_kanban):
     """Under the seal the same write path runs green: a real card row lands in
     the sandbox DB and in NO other kanban.db anywhere."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kdbc
 
-    assert kb.kanban_db_path() == Path(kanban_seal["kanban_root"]) / "kanban.db"
+    assert kb.kanban_db_path() == Path(sealed_kanban["kanban_root"]) / "kanban.db"
     conn = kdbc.connect()
     try:
         task_id = kb.create_task(conn, title="sealed-helper-probe", assignee="nobody")
@@ -122,7 +122,7 @@ def test_sealed_card_writes_land_in_the_sandbox(tmp_path, kanban_seal):
         kb.attachments_root(),
         kb.worker_logs_dir(),
     ):
-        assert candidate.is_relative_to(Path(kanban_seal["kanban_root"]).resolve())
+        assert candidate.is_relative_to(Path(sealed_kanban["kanban_root"]).resolve())
 
 
 def test_refusal_message_names_the_seal_recipe():
@@ -130,6 +130,6 @@ def test_refusal_message_names_the_seal_recipe():
     names the resolved path and points at the fixture that fixes it."""
     msg = str(KanbanLiveRootRefusal(
         "kanban root <path> resolves under the live Hermes root <path>; "
-        "use the kanban_seal fixture"
+        "use the sealed_kanban fixture"
     ))
-    assert "kanban_seal" in msg
+    assert "sealed_kanban" in msg

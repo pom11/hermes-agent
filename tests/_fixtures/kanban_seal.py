@@ -5,7 +5,7 @@ refuse a write that reaches the real home — but they only bite when their
 patched primitive is actually the one used: a card written through a lazily
 imported module, or from a child process, escapes them. This seam removes the
 dependency on that timing: every kanban-touching test asks for the
-``kanban_seal`` fixture (or calls :func:`seal_test_kanban_home` when it builds
+``sealed_kanban`` fixture (or calls :func:`seal_test_kanban_home` when it builds
 a child env) and the *resolution itself* can no longer point at the operator's
 board — HOME, HERMES_HOME and every board path env are pinned into a sandbox,
 non-opt-in, before the test body runs.
@@ -78,7 +78,7 @@ def _refuse_if_live(candidate: Path, live_root: Path | None, what: str) -> None:
         raise KanbanLiveRootRefusal(
             f"kanban seal: {what} resolves to {candidate}, under the live Hermes "
             f"root {live_root}. Refusing before any write — point the seal at a "
-            "sandbox root instead (the `kanban_seal` fixture does this for the "
+            "sandbox root instead (the `sealed_kanban` fixture does this for the "
             "whole test)."
         )
 
@@ -96,7 +96,7 @@ def seal_test_kanban_home(
     is a fully-sealed copy of the source environment, ready to hand a
     subprocess (``subprocess.run(..., env=sealed["env"])``). Pure w.r.t. the
     process: this function alone computes and refuses, it never mutates
-    ``os.environ``; the ``kanban_seal`` fixture (or :func:`apply_kanban_seal`)
+    ``os.environ``; the ``sealed_kanban`` fixture (or :func:`apply_kanban_seal`)
     puts a seal onto the live env, restoring it afterwards.
 
     *live_root* is the operator's Hermes root (defaults to
@@ -178,12 +178,20 @@ def apply_kanban_seal(sealed: dict, *, env_set: callable, env_del: callable) -> 
 
 
 @pytest.fixture
-def kanban_seal(tmp_path, monkeypatch):
+def sealed_kanban(tmp_path, monkeypatch):
     """Seal this test's kanban surface into its tmp dir — non-opt-in, complete.
 
-    Usage: ``def test_x(kanban_seal): ...`` — ``kanban_seal["env"]`` is the
-    child-ready sealed environment for subprocess-driven tests. Refuses (see
-    :class:`KanbanLiveRootRefusal`) rather than pointing at the operator board.
+    Usage (pytest registers fixtures by the importing module's attribute
+    name; the fixture name avoids colliding with a test body's own
+    ``sealed`` variable)::
+
+        from tests._fixtures.kanban_seal import sealed_kanban
+
+        def test_x(sealed_kanban):
+            ...  # sealed_kanban["env"] is the child-ready sealed environment
+
+    Refuses (:class:`KanbanLiveRootRefusal`) rather than pointing at the
+    operator board.
     """
     sealed = seal_test_kanban_home(tmp_path / "kanban-seal")
     with contextlib.ExitStack() as stack:
