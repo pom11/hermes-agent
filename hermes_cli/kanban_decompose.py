@@ -374,6 +374,18 @@ def decompose_task(
     if task is None:
         return DecomposeOutcome(task_id, False, reason)
 
+    if task.block_recurrences >= kb.BLOCK_RECURRENCE_LIMIT:
+        # A card routed to triage by the unblock-loop breaker is a HUMAN
+        # escalation, not rough-idea intake: its block text reads like work,
+        # and decomposing it invents children from a refusal and rewrites the
+        # assignee away from the owner whose decision is pending. Leave the
+        # card exactly as it is — a human/orchestrator handles it.
+        return DecomposeOutcome(
+            task_id, False,
+            f"block-loop provenance ({task.block_recurrences} same-cause "
+            "blocks) — left in triage for a human/orchestrator",
+        )
+
     routing = _load_routing(root_assignee=task.assignee)
     raw, reason = _call_aux(
         "decompose", task_id, aux_task="kanban_decomposer", system=_SYSTEM_PROMPT,
